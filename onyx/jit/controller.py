@@ -4,6 +4,7 @@ generated traces (the `E` object)."""
 from ..values import VObject, VArray, VClosure, truthy, eq as val_eq
 from ..errors import LangThrow
 from ..interp import vrepr, _NO_TRACE
+from ..opcodes import JMP
 from .recorder import Recorder
 from . import optimize as opt
 from .regalloc import allocate
@@ -116,6 +117,11 @@ class Tiered:
                             entry_rt=list(f.locals) + list(f.stack))
         if ct is None:
             return
+        # Entering the trace takes over control at the loop header, which
+        # skips the interpreter's closing JMP bytecode; emit its event so the
+        # semantic stream stays aligned with the shadow engine.
+        if self.events_on and f.pc < len(f.code) and f.code[f.pc][0] == JMP:
+            self.interp.ev("op", f.code.name, f.pc, "JMP")
         res = self.run_trace(ct, list(f.locals) + list(f.stack))
         ct.n_enter += 1
         if res[0] == "d":

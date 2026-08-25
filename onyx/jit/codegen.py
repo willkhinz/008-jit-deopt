@@ -166,7 +166,11 @@ def generate(ctrl, trace, entry_vals, name):
 
     def gen_ins(ins, em):
         op = ins.op
-        if op in ("evt",) or op.startswith("nop_") or op == "evt_like":
+        if op == "evt":
+            fname, pc, opname, ln = ins.aux
+            em(f"if E.EV: E.ev('op', {fname!r}, {pc}, {opname!r})")
+            return
+        if op.startswith("nop_") or op == "evt_like":
             return
         if op in ("trypush", "trypop", "endfinally"):
             return

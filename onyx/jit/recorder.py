@@ -80,6 +80,7 @@ class Recorder:
             f.stack.append(self.sv_arg(v))
         self.frames.append(f)
         self.meta_start = len(self.ctrl.metas)
+        self._pending_evt = None
         # entry environment (for loop-close phi construction)
         self.entry_locals = list(f.locals)
         self.entry_stack = list(f.stack)
@@ -105,9 +106,22 @@ class Recorder:
         s.rt = rtval
         return s
 
+    GUARD_OPS = {"guard_int", "guard_num", "guard_str", "guard_list",
+                 "guard_obj", "guard_shape", "guard_target", "guard_range",
+                 "guard_nonzero", "guard_truthy"}
+
     def emit(self, op, args=(), aux=None, site=0, out=_NA, evname="",
              line=0, evpc=None):
         f = self.frames[-1]
+        # delay the source-op event marker until after this bytecode's guards,
+        # so a guard failure + interpreter redo does not duplicate the event.
+        if self._pending_evt is not None and op not in self.GUARD_OPS:
+            fname, pcx, opname, lnx = self._pending_evt
+            self._pending_evt = None
+            ev_ins = Ins_("evt", [], (fname, pcx, opname, lnx), 0, None,
+                          fname, pcx, "", lnx)
+            self.trace.ins.append(ev_ins)
+            self.budget -= 1
         ins = Ins_(op, args, aux, site,
                    SVal("ins") if out is not _NA else None,
                    f.codename, evpc if evpc is not None else f.pc - 1,
@@ -117,6 +131,15 @@ class Recorder:
         self.trace.ins.append(ins)
         self.budget -= 1
         return ins
+
+    def flush_evt(self):
+        if self._pending_evt is not None:
+            fname, pcx, opname, lnx = self._pending_evt
+            self._pending_evt = None
+            ev_ins = Ins_("evt", [], (fname, pcx, opname, lnx), 0, None,
+                          fname, pcx, "", lnx)
+            self.trace.ins.append(ev_ins)
+            self.budget -= 1
 
     # ---- meta snapshotting ----
     def slot_of(self, sv):
@@ -230,13 +253,16 @@ class Recorder:
     def step(self, f, op, a, b, ln, pc):
         st = f.stack
         loc = f.locals
-        self.emit("evt", [], aux=(f.codename, pc, OPNAMES[op], ln), out=_NA)
+        self._pending_evt = (f.codename, pc, OPNAMES[op], ln)
         if op == O.CONST:
             st.append(self.sv_const(a))
+            self.flush_evt()
         elif op == O.LOADL:
             st.append(loc[a])
+            self.flush_evt()
         elif op == O.STOREL:
             loc[a] = st.pop()
+            self.flush_evt()
         elif op == O.BINOP:
             pre = self.pre_meta(("binop", f.codename, pc))
             r = st.pop()
@@ -262,6 +288,7 @@ class Recorder:
                     ins = self.emit_generic_1("neg", v, b, ln, "UNOP", pre)
                 st.append(ins.out)
         elif op == O.JMP:
+            self.flush_evt()
             f.pc = a
         elif op in (O.JF, O.JT):
             v = st.pop()
@@ -272,6 +299,10 @@ class Recorder:
             exit_pc = f.pc if jump_taken else a
             if jump_taken:
                 f.pc = a
+            # Branch guards do not redo the JF/JT on failure (the condition
+            # is consumed on both paths, so the op event is flushed before
+            # the guard.
+            self.flush_evt()
             # observed truthiness along the continuing path
             obs_t = (not jump_taken) if op == O.JF else jump_taken
             meta = self.ctrl.new_meta(("branch", f.codename, pc),
@@ -476,12 +507,12 @@ class Recorder:
                     and len(self.frames) == 1):
                 if self.close_loop(pc):
                     return True
-                self.terminate_deopt("loopmismatch", pc)
+                self.terminate_deopt("loopmismatch", pc + 1)
                 return True
-            self.terminate_deopt("backedge", pc)
+            self.terminate_deopt("backedge", pc + 1)
             return True
         elif op == O.NOP:
-            pass
+            self.flush_evt()
         elif op == O.LOADG:
             wv = self.w
             if a in wv.vars:
@@ -500,6 +531,7 @@ class Recorder:
             self.emit("storeg", [vsv], aux=a, out=_NA)
         else:
             raise RuntimeError(f"recorder: bad opcode {op}")
+        self.flush_evt()
         return False
 
     # ---- operations ----
@@ -761,6 +793,13 @@ class Recorder:
             self.snap_frames(backedge_pc), backedge_pc,
             self.trace_name_hint())
         self.trace.exit_backedge_meta = bem
+        # the closing JMP bytecode is never executed by the recorder; emit a
+        # synthetic event marker so optimized iterations produce the same
+        # event stream as the interpreter.
+        jmp_pc = backedge_pc + 1
+        if jmp_pc < len(f.code) and f.code[jmp_pc][0] == O.JMP:
+            self.emit("evt", [], aux=(f.codename, jmp_pc, "JMP",
+                                      f.code[jmp_pc][3]), out=_NA)
         self.emit("loopback", [], aux=new_phis, out=_NA)
         self.closed = "loop"
         return True
