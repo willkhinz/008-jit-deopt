@@ -40,6 +40,10 @@ class ShapeTable:
     def __init__(self):
         self.by_key = {}
         self.next_sid = 1
+        self.by_sid = {}
+
+    def by_key_shape(self, sid):
+        return self.by_sid[sid]
 
     def root(self, klass):
         s = self.by_key.get((klass.name, ()))
@@ -47,6 +51,7 @@ class ShapeTable:
             s = Shape(self.next_sid, klass, ())
             self.next_sid += 1
             self.by_key[(klass.name, ())] = s
+            self.by_sid[s.sid] = s
             klass.root_shape = s
         return s
 
@@ -56,6 +61,7 @@ class ShapeTable:
             s = Shape(self.next_sid, klass, keys)
             self.next_sid += 1
             self.by_key[(klass.name, keys)] = s
+            self.by_sid[s.sid] = s
         return s
 
 
@@ -136,6 +142,8 @@ class Interp:
         self.profiler = profiler
         self.jit = None            # set by tiering controller
         self.trace_depth = 0       # guard against trace-in-trace recursion
+        self._floor = 0
+        self.fb = None             # speculation feedback (dict of dicts)
 
     # ---- events ----
     def ev(self, *parts):
@@ -172,9 +180,12 @@ class Interp:
         return self.result
 
     # ---- core loop ----
-    def loop(self, cap):
+    def loop(self, cap, floor=None):
+        if floor is None:
+            floor = self._floor
         w = self.w
         rec = self.events is not None
+        fb = self.fb
         while self.frames:
             f = self.frames[-1]
             self.steps += 1
@@ -192,6 +203,9 @@ class Interp:
                 elif op == O.BINOP:
                     r = f.stack.pop()
                     l = f.stack.pop()
+                    if fb is not None:
+                        _fb_add(fb["binop"], b,
+                                (_tclass(l), _tclass(r)))
                     f.stack.append(self.binop(l, r, a))
                 elif op == O.STOREL:
                     f.locals[a] = f.stack.pop()
@@ -210,6 +224,8 @@ class Interp:
                     argv = f.stack[len(f.stack) - n:] if n else []
                     if n:
                         del f.stack[len(f.stack) - n:]
+                    if fb is not None:
+                        _fb_add(fb["call"], b, id(callee))
                     if self.jit is not None:
                         res = self.jit.maybe_enter_call(
                             self, f, ln, callee, argv, b, recv=None, meth=None)
@@ -218,9 +234,7 @@ class Interp:
                             if tag == "ok":
                                 f.stack.append(res[1])
                                 continue
-                            elif tag == "deopt":
-                                self.deopt_resume(res[1], res[2],
-                                                  pending_exc=None)
+                            elif tag == "consumed":
                                 continue
                     self.frames.append(Frame(callee, argv))
                 elif op == O.MCALL:
@@ -232,6 +246,8 @@ class Interp:
                     if m is None:
                         raise LangThrow(
                             f"AttributeError: {recv.shape.cls.name}.{meth}")
+                    if fb is not None:
+                        _fb_add(fb["mcall"], b, recv.shape.sid)
                     argv = f.stack[len(f.stack) - argc:] if argc else []
                     if argc:
                         del f.stack[len(f.stack) - argc:]
@@ -247,9 +263,7 @@ class Interp:
                             if tag == "ok":
                                 f.stack.append(res[1])
                                 continue
-                            elif tag == "deopt":
-                                self.deopt_resume(res[1], res[2],
-                                                  pending_exc=None)
+                            elif tag == "consumed":
                                 continue
                     self.frames.append(Frame(m, argv))
                 elif op == O.RET:
@@ -259,8 +273,10 @@ class Interp:
                         self.deliver_wrap(f, hv, RetWrap(v))
                         continue
                     self.frames.pop()
-                    if self.frames:
+                    if len(self.frames) > floor:
                         self.frames[-1].stack.append(v)
+                    elif floor > 0 and len(self.frames) == floor:
+                        return v
                     else:
                         self.result = v
                 elif op == O.JT:
@@ -286,6 +302,8 @@ class Interp:
                     f.stack.append(o)
                 elif op == O.GETATTR:
                     o = f.stack.pop()
+                    if fb is not None and type(o) is VObject:
+                        _fb_add(fb["shape"], b, o.shape.sid)
                     if type(o) is not VObject:
                         raise LangThrow("TypeError: attr of non-object")
                     idx = o.shape.index.get(a)
@@ -297,6 +315,8 @@ class Interp:
                 elif op == O.SETATTR:
                     v = f.stack.pop()
                     o = f.stack.pop()
+                    if fb is not None and type(o) is VObject:
+                        _fb_add(fb["shape"], b, o.shape.sid)
                     if type(o) is not VObject:
                         raise LangThrow("TypeError: setattr on non-object")
                     o.set(a, v, w.shapes)
@@ -305,11 +325,15 @@ class Interp:
                 elif op == O.IDXGET:
                     i = f.stack.pop()
                     o = f.stack.pop()
+                    if fb is not None:
+                        _fb_add(fb["idx"], b, _contkind(o))
                     f.stack.append(self.index_get(o, i))
                 elif op == O.IDXSET:
                     v = f.stack.pop()
                     i = f.stack.pop()
                     o = f.stack.pop()
+                    if fb is not None:
+                        _fb_add(fb["idx"], b, _contkind(o))
                     self.index_set(o, i, v)
                 elif op == O.LIST:
                     n = a
@@ -365,6 +389,8 @@ class Interp:
                             self.frames.pop()
                             if self.frames:
                                 self.frames[-1].stack.append(v)
+                            elif floor > 0 and len(self.frames) == floor:
+                                return v
                             else:
                                 self.result = v
                 elif op == O.BACKEDGE:
@@ -405,6 +431,57 @@ class Interp:
             except LangThrow as ex:
                 self.unwind(ex, f, ln)
 
+    # ---- runtime helper ops shared with the JIT codegen ----
+    def do_print(self, v):
+        sv = fmt(v)
+        self.out.append(sv)
+        if self.events is not None:
+            self.ev("print", sv)
+
+    def ev_setf(self, site, lid, name, v):
+        if self.events is not None:
+            self.ev("setf", site, lid, name, vrepr(v))
+
+    def generic_len(self, v):
+        tv = type(v)
+        if tv is list:
+            return len(v)
+        if tv is VArray:
+            return len(v.items)
+        if tv is str:
+            return len(v)
+        raise LangThrow("TypeError: len of non-list")
+
+    def generic_getattr(self, o, name):
+        to = type(o)
+        if to is not VObject:
+            raise LangThrow("TypeError: attr of non-object")
+        idx = o.shape.index.get(name)
+        if idx is None:
+            raise LangThrow(f"AttributeError: no field {name} "
+                            f"on {o.shape.cls.name}")
+        return o.slots[idx]
+
+    def generic_setattr(self, o, name, v, site=0):
+        to = type(o)
+        if to is not VObject:
+            raise LangThrow("TypeError: setattr on non-object")
+        o.set(name, v, self.w.shapes)
+        self.ev_setf(site, o.lid, name, v)
+        return None
+
+    def exec_sub(self, clos, args):
+        """Run a call interpreted while a trace is being recorded; isolated
+        from the suspended real frames below `base`."""
+        base = len(self.frames)
+        saved_floor = self._floor
+        self._floor = base
+        self.frames.append(Frame(clos, args))
+        try:
+            return self.loop(self.step_cap, floor=base)
+        finally:
+            self._floor = saved_floor
+
     # ---- unwinding ----
     def unwind(self, ex, origin_f, origin_ln):
         """Deliver an in-flight exception through the explicit frame stack."""
@@ -428,6 +505,8 @@ class Interp:
             ex.add(cf.code.name, line, cf.pc - 1)
             started = True
             self.frames.pop()
+            if len(self.frames) < self._floor:
+                raise ex
         self.uncaught = (ex.value, ex.tb)
         self.result = None
         self.frames = []
@@ -452,15 +531,21 @@ class Interp:
         f.pc = h["pc"]
 
     # ---- deopt landing ----
-    def deopt_resume(self, meta, payload, pending_exc):
-        """Replace/push frames according to deopt metadata and continue."""
+    def deopt_resume(self, meta, payload, pending_exc, mode="replace"):
+        """Rebuild interpreter frames from metadata. mode='replace': swap the
+        current real frame (OSR exit / in-frame trace). mode='push': keep the
+        calling frame intact and push the whole reconstructed chain (call
+        entry)."""
         frames = materialize_frames(self, meta, payload)
         cur = self.frames[-1]
-        # outermost reconstructed frame replaces the current real frame
-        assert frames[0][0].code.name == cur.code.name, \
-            "deopt outermost frame mismatch"
-        self.frames[-1] = frames[0][1]
-        for _fname, fr in frames[1:]:
+        if mode == "replace":
+            assert frames[0][1].code.name == cur.code.name, \
+                "deopt outermost frame mismatch"
+            self.frames[-1] = frames[0][1]
+            rest = frames[1:]
+        else:
+            rest = frames
+        for _fname, fr in rest:
             self.frames.append(fr)
         if pending_exc is not None:
             self.route_pending_exception(pending_exc, frames)
@@ -640,3 +725,32 @@ def snapshot_state(interp):
         walk(r)
     return {"frames": frames, "heap": dict(sorted(heap.items())),
             "out": list(interp.out)}
+
+
+def _tclass(v):
+    t = type(v)
+    if t is int:
+        return "int"
+    if t is float:
+        return "float"
+    if t is str:
+        return "str"
+    return "other"
+
+
+def _contkind(o):
+    t = type(o)
+    if t is list or t is VArray:
+        return "list"
+    if t is str:
+        return "str"
+    return "other"
+
+
+def _fb_add(d, key, val):
+    s = d.get(key)
+    if s is None:
+        d[key] = {val}
+        return
+    if val not in s and len(s) < 4:
+        s.add(val)
