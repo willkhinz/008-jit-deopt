@@ -60,9 +60,24 @@ def allocate(trace, k=K_REGS):
             touch(ins.out_lid, i)
             extend(ins.out_lid, i)
 
+    # pin loop phis: live across the entire loop body
+    n_ins = len(trace.ins)
+    seen_phi = set()
+    for ins in trace.ins:
+        if ins.op == "loopback":
+            for p in ins.aux.values():
+                if id(p) not in seen_phi:
+                    seen_phi.add(id(p))
+                    iv = intervals.get(id(p))
+                    if iv is None:
+                        iv = _Iv(p, 0)
+                        intervals[id(p)] = iv
+                    iv.phi = True
+                    iv.start = 0
+                    iv.end = n_ins
     items = sorted(intervals.values(), key=lambda iv: iv.start)
     for iv in items:
-        iv.phi = iv.sv.kind == "phi"
+        iv.phi = iv.sv.kind == "phi" or getattr(iv, "phi", False)
     items.sort(key=lambda iv: (not iv.phi, iv.start))
 
     alloc_map = {}

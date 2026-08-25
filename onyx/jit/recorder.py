@@ -91,8 +91,8 @@ class Recorder:
         if code.name in w.funcs:
             return ("global", code.name)
         for cn, kls in w.classes.items():
-            for mn, mc in kls.methods.items():
-                if mc is code:
+            for mn, mclosure in kls.methods.items():
+                if mclosure.code is code:
                     return ("method", cn, mn)
         return ("global", code.name)
 
@@ -153,28 +153,43 @@ class Recorder:
 
     def snap_frames(self, top_pc_next):
         frames = []
+        recs = {}
         n = len(self.frames)
+
+        def slot_with_rec(sv):
+            if sv is not None and sv.kind == "alloc":
+                node = sv.aux
+                recs.setdefault(node.aid, {
+                    "cls": node.cls_name,
+                    "keys": list(node.fields.keys()),
+                    "fields": {f: self.slot_of(x)
+                               for f, x in node.fields.items()},
+                    "lid_vid": node.lid.vid,
+                })
+            return self.slot_of(sv)
+
         for i, env in enumerate(self.frames):
-            if i == n - 1:
-                pcn = top_pc_next
-            else:
-                pcn = env.call_pc + 1
+            pcn = top_pc_next if i == n - 1 else env.call_pc + 1
             fm = FrameMetaDraft(
                 env.codename, env.closure_ref, pcn, env.code.nlocals,
-                [self.slot_of(v) for v in env.locals],
-                [self.slot_of(v) for v in env.stack],
+                [slot_with_rec(v) for v in env.locals],
+                [slot_with_rec(v) for v in env.stack],
                 [(h["kind"], h["pc"], h["depth"], h["active"])
                  for h in env.handlers])
             frames.append(fm)
-        return frames
+        return frames, recs
+
+
 
     def guard(self, op, args, key_kind, aux=None, site=0, pc_next=None):
         """Insert a guard. On failure, interpretation resumes at pc_next
         (default: current op, i.e., redo)."""
         cur = self.frames[-1]
         pn = cur.pc - 1 if pc_next is None else pc_next
-        meta = self.ctrl.new_meta(key_kind, self.snap_frames(pn), pn,
+        frames, recs = self.snap_frames(pn)
+        meta = self.ctrl.new_meta(key_kind, frames, pn,
                                   self.trace_name_hint())
+        meta._rec_drafts.update(recs)
         ins = self.emit(op, args, aux, site, out=_NA)
         ins.aux_guard_meta = meta
         return ins
@@ -187,8 +202,11 @@ class Recorder:
         the interpreter can redo the op generically after deopt."""
         cur = self.frames[-1]
         pcv = cur.pc - 1 if pc is None else pc
-        return self.ctrl.new_meta(key_kind, self.snap_frames(pcv), pcv,
+        frames, recs = self.snap_frames(pcv)
+        meta = self.ctrl.new_meta(key_kind, frames, pcv,
                                   self.trace_name_hint())
+        meta._rec_drafts.update(recs)
+        return meta
 
     # ---- speculation planning ----
     def poisoned(self, key):
@@ -305,9 +323,11 @@ class Recorder:
             self.flush_evt()
             # observed truthiness along the continuing path
             obs_t = (not jump_taken) if op == O.JF else jump_taken
+            fr, rc = self.snap_frames(exit_pc)
             meta = self.ctrl.new_meta(("branch", f.codename, pc),
-                                      self.snap_frames(exit_pc), exit_pc,
+                                      fr, exit_pc,
                                       self.trace_name_hint())
+            meta._rec_drafts.update(rc)
             ins = self.emit("guard_truthy", [v], aux=obs_t, out=_NA)
             ins.aux_guard_meta = meta
         elif op == O.CALL:
@@ -444,9 +464,11 @@ class Recorder:
         elif op == O.THROW:
             v = st.pop()
             self.interp.ev_throw(v.rt)
+            tfr, trc = self.snap_frames(pc + 1)
             meta = self.ctrl.new_meta(("throw", f.codename, pc),
-                                      self.snap_frames(pc + 1), pc + 1,
+                                      tfr, pc + 1,
                                       self.trace_name_hint())
+            meta._rec_drafts.update(trc)
             self.emit(THROWV, [v], out=_NA, evname="THROW", line=ln)
             self.trace.exit_raise_meta = meta
             self.closed = "raise"
@@ -565,15 +587,15 @@ class Recorder:
             self.emit(LOADF, [o], aux=name, site=site, out=fv.rt,
                       evname="GETATTR", line=ln)
             return fv
-        sids = self.plan_shapes(site, "getattr")
+        sids = self.plan_shapes(site)
         if len(sids) == 1:
             shape = self.w.shapes.by_key_shape(sids[0])
             gi = self.emit(GUARD_SHAPE, [o],
                            aux=(sids[0], shape.cls.method_version), out=_NA)
             gi.aux_guard_meta = pre
-            ins = self.emit(LOADF, [o], aux=name, site=site,
-                            out=o.rt.slots[shape.index[name]],
-                            evname="GETATTR", line=ln)
+            ins = self.emit(LOADF, [o],
+                            aux=("off", shape.index[name], name), site=site,
+                            out=o.rt.slots[shape.index[name]])
             return ins.out
         if len(sids) == 2 and name in \
                 self.w.shapes.by_key_shape(sids[0]).index and \
@@ -716,10 +738,12 @@ class Recorder:
 
     # ---- termination ----
     def terminate_deopt(self, reason, pc):
+        dfr, drc = self.snap_frames(pc)
         meta = self.ctrl.new_meta(("exit", reason, self.frames[-1].codename,
                                    pc),
-                                  self.snap_frames(pc), pc,
+                                  dfr, pc,
                                   self.trace_name_hint())
+        meta._rec_drafts.update(drc)
         self.emit("deopt_exit", [], aux=(reason,), out=_NA)
         self.trace.exit_deopt_meta = meta
         self.closed = "deopt"
@@ -788,10 +812,12 @@ class Recorder:
             for draft in meta._rec_drafts.values():
                 draft["fields"] = {f: conv_slot(x)
                                    for f, x in draft["fields"].items()}
+        bfr, brc = self.snap_frames(backedge_pc)
         bem = self.ctrl.new_meta(
             ("backedge", f.codename, self.header_pc),
-            self.snap_frames(backedge_pc), backedge_pc,
+            bfr, backedge_pc,
             self.trace_name_hint())
+        bem._rec_drafts.update(brc)
         self.trace.exit_backedge_meta = bem
         # the closing JMP bytecode is never executed by the recorder; emit a
         # synthetic event marker so optimized iterations produce the same

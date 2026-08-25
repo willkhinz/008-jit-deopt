@@ -8,6 +8,7 @@ from ..opcodes import JMP
 from .recorder import Recorder
 from . import optimize as opt
 from .regalloc import allocate
+from .valcheck import check_mapped
 from .codegen import generate
 
 
@@ -41,6 +42,7 @@ class Tiered:
         self.events_on = False
         self.force_key = None
         self.recording = False
+        self.running = 0          # >0 while a compiled trace is executing
         self.metas = []
         self.traces = {}
         self.compile_counts = {}
@@ -80,7 +82,7 @@ class Tiered:
     # ---- interpreter hooks ----
     def maybe_enter_call(self, interp, f, ln, callee, argv, site,
                          recv=None, meth=None):
-        if self.recording:
+        if self.recording or self.running:
             return _NO_TRACE
         name = callee.code.name
         if self.policy.is_blacklisted(name):
@@ -88,7 +90,8 @@ class Tiered:
         if not self.prof.hot_func(name):
             return _NO_TRACE
         entry_rt = list(argv) + list(callee.captures)
-        ct = self.get_trace(("func", name), entry_rt=entry_rt)
+        ct = self.get_trace(("func", name), entry_rt=entry_rt,
+                            osr_ctx=callee.code)
         if ct is None:
             return _NO_TRACE
         res = self.run_trace(ct, entry_rt)
@@ -156,8 +159,8 @@ class Tiered:
         m0 = len(self.metas)
         try:
             if kind == "func":
-                codename = key[1]
-                code = self.lookup_code(codename)
+                code = osr_ctx if hasattr(osr_ctx, "nargs") else \
+                    self.lookup_code(key[1])
                 nargs = code.nargs
                 init_locals = [None] * code.nlocals
                 k = 0
@@ -208,6 +211,9 @@ class Tiered:
         alloc_map, vid_map, spills = allocate(trace)
         trace.alloc_map = alloc_map
         trace.vid_map = vid_map
+        if not check_mapped(trace, alloc_map):
+            del self.metas[m0:]
+            return None
         self.stats["spills"] += spills
         opt.dce(trace)
         name = f"tr_{kind}_{len(self.traces)}"
@@ -221,9 +227,9 @@ class Tiered:
         if codename in w.funcs:
             return w.funcs[codename]
         for cn, kls in w.classes.items():
-            for mn, mc in kls.methods.items():
-                if mc.name == codename or mc.code.name == codename:
-                    return mc
+            for mn, mclosure in kls.methods.items():
+                if mclosure.code.name == codename or mn == codename:
+                    return mclosure.code
         raise KeyError(codename)
 
     @staticmethod
@@ -236,7 +242,11 @@ class Tiered:
 
     # ---- trace execution ----
     def run_trace(self, ct, vals):
-        return ct.fn(self, *vals)
+        self.running += 1
+        try:
+            return ct.fn(self, *vals)
+        finally:
+            self.running -= 1
 
     # ---- helpers used by generated code (the `E` object) ----
     def next_lid(self):

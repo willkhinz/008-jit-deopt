@@ -50,6 +50,19 @@ def scalar_replace(trace):
 
     for ins in trace.ins:
         if ins.op == LOADF and ins.args and ins.args[0].kind == "alloc" \
+                and ins.args[0].aux.escaped:
+            ins.op = "generic"
+            ins.aux = ("getattr", ins.aux)
+            new_ins.append(ins)
+            continue
+        if ins.op == STOREF and ins.args and ins.args[0].kind == "alloc" \
+                and ins.args[0].aux.escaped:
+            name = ins.aux if isinstance(ins.aux, str) else ins.aux[2]
+            ins.op = "generic"
+            ins.aux = ("setattr", name)
+            new_ins.append(ins)
+            continue
+        if ins.op == LOADF and ins.args and ins.args[0].kind == "alloc" \
                 and not ins.args[0].aux.escaped:
             node = ins.args[0].aux
             fv = node.fields.get(ins.aux)
@@ -66,7 +79,11 @@ def scalar_replace(trace):
                 and not ins.args[0].aux.escaped:
             node = ins.args[0].aux
             node.fields[ins.aux] = ins.args[1]
-            ins.op = "evt_like"
+            # keep a pure event marker so the semantic stream still sees the
+            # field write (the object itself is never materialized here)
+            ins.op = "setf_evt"
+            ins.args = [node.lid, ins.args[1]]
+            ins.aux = (ins.site, ins.aux)
             ins.out = None
             new_ins.append(ins)
             continue
@@ -90,6 +107,21 @@ def scalar_replace(trace):
                 ol = getattr(ins, "out_lid", None)
                 if ol is not None:
                     pass
+                if ins.op == "loopback":
+                    new_aux = {}
+                    for k2, p2 in ins.aux.items():
+                        e2_, b2 = p2.entry, p2.back
+                        r2 = repl.get(id(e2_))
+                        if r2 is not None and e2_.kind != "phi":
+                            e2_ = r2
+                        r3 = repl.get(id(b2))
+                        if r3 is not None and b2.kind != "phi":
+                            b2 = r3
+                        from .ir import SVal as _S
+                        np2 = _S("phi", entry=e2_, back=b2)
+                        np2.rt = b2.rt
+                        new_aux[k2] = np2
+                    ins.aux = new_aux
         trace.meta_repl = vid_repl
     else:
         trace.meta_repl = {}

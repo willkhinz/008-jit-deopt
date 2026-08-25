@@ -170,6 +170,11 @@ def generate(ctrl, trace, entry_vals, name):
             fname, pc, opname, ln = ins.aux
             em(f"if E.EV: E.ev('op', {fname!r}, {pc}, {opname!r})")
             return
+        if op == "setf_evt":
+            site, fname = ins.aux
+            em(f"if E.EV: E.ev('setf', {site}, {R(ins.args[0])}, "
+               f"{fname!r}, E.vr({R(ins.args[1])}))")
+            return
         if op.startswith("nop_") or op == "evt_like":
             return
         if op in ("trypush", "trypop", "endfinally"):
