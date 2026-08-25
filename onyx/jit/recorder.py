@@ -12,7 +12,8 @@ from .ir import (SVal, TraceIR, AllocNode,
 
 INLINE_MAX_OPS = 140
 MAX_INLINE_DEPTH = 5
-MAX_TRACE_INS = 700
+RECURSION_INLINE_DEPTH = 3
+MAX_TRACE_INS = 900
 
 _NA = object()
 
@@ -481,9 +482,22 @@ class Recorder:
             return True
         elif op == O.NOP:
             pass
+        elif op == O.LOADG:
+            wv = self.w
+            if a in wv.vars:
+                rt = wv.vars[a]
+            elif a in wv.funcs:
+                rt = wv.global_closure(a)
+            elif a in wv.classes:
+                rt = wv.classes[a]
+            else:
+                raise LangThrow(f"NameError: unknown global {a}")
+            ins = self.emit("loadg", [], aux=a, out=rt)
+            st.append(ins.out)
         elif op == O.STOREG:
-            self.w.vars[a] = st.pop().rt
-            self.emit("storeg", [], aux=a, out=_NA, evname="STOREG", line=ln)
+            vsv = st.pop()
+            self.w.vars[a] = vsv.rt
+            self.emit("storeg", [vsv], aux=a, out=_NA)
         else:
             raise RuntimeError(f"recorder: bad opcode {op}")
         return False
@@ -578,8 +592,11 @@ class Recorder:
         if not self.ctrl.policy.is_blacklisted(name):
             gi = self.emit(GUARD_TARGET, [clos_s], aux=callee, out=_NA)
             gi.aux_guard_meta = pre
+            same = sum(1 for env in self.frames
+                       if env.codename == name)
             if (len(callee.code) <= INLINE_MAX_OPS
-                    and len(self.frames) < MAX_INLINE_DEPTH):
+                    and len(self.frames) < MAX_INLINE_DEPTH
+                    and same < RECURSION_INLINE_DEPTH):
                 self.inline_into(callee, argv, pc)
                 return
         res = self.exec_generic_call(callee, [x.rt for x in argv])
@@ -599,8 +616,11 @@ class Recorder:
                                     rrt.shape.cls.method_version),
                                out=_NA)
                 gi.aux_guard_meta = pre
+                msame = sum(1 for env in self.frames
+                            if env.codename == m.code.name)
                 if len(m.code) <= INLINE_MAX_OPS and \
-                        len(self.frames) < MAX_INLINE_DEPTH:
+                        len(self.frames) < MAX_INLINE_DEPTH and \
+                        msame < RECURSION_INLINE_DEPTH:
                     self.inline_into(m, [recv] + args, pc)
                     return
                 res = self.exec_generic_call(m, [recv.rt] +

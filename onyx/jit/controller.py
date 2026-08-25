@@ -3,7 +3,7 @@ deopt-meta registry, speculation policy, and the runtime helpers used by
 generated traces (the `E` object)."""
 from ..values import VObject, VArray, VClosure, truthy, eq as val_eq
 from ..errors import LangThrow
-from ..interp import vrepr
+from ..interp import vrepr, _NO_TRACE
 from .recorder import Recorder
 from . import optimize as opt
 from .regalloc import allocate
@@ -86,10 +86,11 @@ class Tiered:
             return _NO_TRACE
         if not self.prof.hot_func(name):
             return _NO_TRACE
-        ct = self.get_trace(("func", name))
+        entry_rt = list(argv) + list(callee.captures)
+        ct = self.get_trace(("func", name), entry_rt=entry_rt)
         if ct is None:
             return _NO_TRACE
-        res = self.run_trace(ct, list(argv) + list(callee.captures))
+        res = self.run_trace(ct, entry_rt)
         ct.n_enter += 1
         if res[0] == "ok":
             return ("ok", res[1])
@@ -111,7 +112,8 @@ class Tiered:
         if not self.prof.hot_loop(name, loop_id):
             return
         key = ("osr", name, loop_id)
-        ct = self.get_trace(key, osr_ctx=(f, loop_id))
+        ct = self.get_trace(key, osr_ctx=(f, loop_id),
+                            entry_rt=list(f.locals) + list(f.stack))
         if ct is None:
             return
         res = self.run_trace(ct, list(f.locals) + list(f.stack))
@@ -129,7 +131,7 @@ class Tiered:
         self.policy.note_failure(meta.key, func_name=fname)
 
     # ---- compilation ----
-    def get_trace(self, key, osr_ctx=None):
+    def get_trace(self, key, osr_ctx=None, entry_rt=None):
         ct = self.traces.get(key)
         if ct is not None:
             return ct
@@ -137,13 +139,13 @@ class Tiered:
         if n >= self.max_compiles_per_key:
             return None
         self.compile_counts[key] = n + 1
-        ct = self.compile(key, osr_ctx)
+        ct = self.compile(key, osr_ctx, entry_rt)
         if ct is None:
             return None
         self.traces[key] = ct
         return ct
 
-    def compile(self, key, osr_ctx=None):
+    def compile(self, key, osr_ctx=None, entry_rt=None):
         kind = key[0]
         m0 = len(self.metas)
         try:
@@ -151,8 +153,14 @@ class Tiered:
                 codename = key[1]
                 code = self.lookup_code(codename)
                 nargs = code.nargs
+                init_locals = [None] * code.nlocals
+                k = 0
+                for pidx in code.params[:nargs]:
+                    init_locals[pidx] = entry_rt[k]; k += 1
+                for pidx in code.params[nargs:]:
+                    init_locals[pidx] = entry_rt[k]; k += 1
                 rec = Recorder(self, self.interp, "func", code, 0,
-                               [None] * code.nlocals, [], -1, -1)
+                               init_locals, [], -1, -1)
                 entry_vals = [rec.frames[0].locals[i]
                               for i in range(code.nargs)]
                 # captured closure variables follow the declared params
@@ -277,6 +285,19 @@ class Tiered:
     def lenof(self, o):
         return self.interp.generic_len(o)
 
+    def loadg(self, name):
+        w = self.w
+        if name in w.vars:
+            return w.vars[name]
+        if name in w.funcs:
+            return w.global_closure(name)
+        if name in w.classes:
+            return w.classes[name]
+        raise LangThrow(f"NameError: unknown global {name}")
+
+    def storeg(self, name, v):
+        self.w.vars[name] = v
+
     def call_any(self, clos, args):
         return self.interp.exec_sub(clos, args)
 
@@ -295,6 +316,4 @@ class Tiered:
         return self.interp.exec_sub(m, [recv] + args)
 
 
-_NO_TRACE = object()
-_NO_TRACE_CONSUMED = object()
-Tiered._NO_TRACE_CONSUMED = _NO_TRACE_CONSUMED
+

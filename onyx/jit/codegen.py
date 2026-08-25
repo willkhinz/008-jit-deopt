@@ -308,6 +308,10 @@ def generate(ctrl, trace, entry_vals, name):
             em(f"{R(ins.out)} = {R(ins.args[0])}[{R(ins.args[1])}]")
         elif op == IDXSET:
             em(f"{R(ins.args[0])}[{R(ins.args[1])}] = {R(ins.args[2])}")
+        elif op == "loadg":
+            em(f"{R(ins.out)} = E.loadg({ins.aux!r})")
+        elif op == "storeg":
+            em(f"E.storeg({ins.aux!r}, {R(ins.args[0])})")
         elif op == "list":
             items = ", ".join(R(a) for a in ins.args)
             em(f"{R(ins.out)} = [{items}]")

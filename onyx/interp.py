@@ -143,6 +143,7 @@ class Interp:
         self.jit = None            # set by tiering controller
         self.trace_depth = 0       # guard against trace-in-trace recursion
         self._floor = 0
+        self._sub = False
         self.fb = None             # speculation feedback (dict of dicts)
 
     # ---- events ----
@@ -215,11 +216,11 @@ class Interp:
                 elif op == O.JMP:
                     f.pc = a
                 elif op == O.CALL:
-                    if self.profiler is not None:
-                        self.profiler.count_call(f, f.pc - 1, b)
                     callee = f.stack.pop()
                     if type(callee) is not VClosure:
                         raise LangThrow("TypeError: call of non-function")
+                    if self.profiler is not None:
+                        self.profiler.count_func(callee.code.name)
                     n = a
                     argv = f.stack[len(f.stack) - n:] if n else []
                     if n:
@@ -254,7 +255,7 @@ class Interp:
                     f.stack.pop()  # receiver
                     argv = [recv] + argv
                     if self.profiler is not None:
-                        self.profiler.count_call(f, f.pc - 1, b)
+                        self.profiler.count_func(m.code.name)
                     if self.jit is not None:
                         res = self.jit.maybe_enter_call(
                             self, f, ln, m, argv, b, recv=recv, meth=meth)
@@ -275,7 +276,7 @@ class Interp:
                     self.frames.pop()
                     if len(self.frames) > floor:
                         self.frames[-1].stack.append(v)
-                    elif floor > 0 and len(self.frames) == floor:
+                    elif len(self.frames) == floor and self._sub:
                         return v
                     else:
                         self.result = v
@@ -389,7 +390,7 @@ class Interp:
                             self.frames.pop()
                             if self.frames:
                                 self.frames[-1].stack.append(v)
-                            elif floor > 0 and len(self.frames) == floor:
+                            elif len(self.frames) == floor and self._sub:
                                 return v
                             else:
                                 self.result = v
@@ -475,12 +476,15 @@ class Interp:
         from the suspended real frames below `base`."""
         base = len(self.frames)
         saved_floor = self._floor
+        saved_sub = self._sub
         self._floor = base
+        self._sub = True
         self.frames.append(Frame(clos, args))
         try:
             return self.loop(self.step_cap, floor=base)
         finally:
             self._floor = saved_floor
+            self._sub = saved_sub
 
     # ---- unwinding ----
     def unwind(self, ex, origin_f, origin_ln):

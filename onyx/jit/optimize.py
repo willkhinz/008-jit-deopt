@@ -119,6 +119,8 @@ def dce(trace):
     collect_meta_vids(trace)
     for _ in range(3):
         used = set()
+        if getattr(trace, "ret_sv", None) is not None:
+            used.add(id(trace.ret_sv))
         for ins in trace.ins:
             for a in ins.args:
                 if a is not None:

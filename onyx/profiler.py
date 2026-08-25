@@ -12,7 +12,10 @@ class Profiler:
         self.osr_threshold = osr_threshold
 
     def count_call(self, frame, pc, site):
-        self.func_calls[frame.code.name] += 1
+        pass
+
+    def count_func(self, codename):
+        self.func_calls[codename] += 1
 
     def count_backedge(self, frame, loop_id, site):
         self.loop_backedges[(frame.code.name, loop_id)] += 1
